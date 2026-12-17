@@ -1,10 +1,9 @@
-import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
-import { IMAGE_UPLOAD_CONFIG } from '../config';
-import { getFirebaseStorage } from './firebase';
+import { IMAGE_UPLOAD_CONFIG, SUPABASE_MEDIA_BUCKET } from '../config';
+import { getSupabaseClient } from './supabase';
 
 /**
  * Resizes and compresses a selected image File in-browser using Canvas
- * (max width 1080px, JPEG quality 0.7) before uploading to Firebase Storage.
+ * (max width 1080px, JPEG quality 0.7) before uploading to Supabase Storage.
  */
 async function compressImageFile(file: File): Promise<Blob> {
   const objectUrl = URL.createObjectURL(file);
@@ -77,7 +76,7 @@ export async function compressAndUploadImage(params: {
   onProgress?.(5);
 
   const blob = await compressImageFile(file);
-  onProgress?.(20);
+  onProgress?.(25);
 
   if (blob.size > IMAGE_UPLOAD_CONFIG.maxBytes) {
     throw new Error(
@@ -85,43 +84,36 @@ export async function compressAndUploadImage(params: {
     );
   }
 
-  const storage = getFirebaseStorage();
+  const supabase = getSupabaseClient();
   const filename = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}.jpg`;
-  const storageRef = ref(storage, `${folder}/${uid}/${filename}`);
+  const filePath = `${folder}/${uid}/${filename}`;
 
-  return new Promise((resolve, reject) => {
-    const uploadTask = uploadBytesResumable(storageRef, blob, {
+  onProgress?.(55);
+  const { error: uploadError } = await supabase.storage
+    .from(SUPABASE_MEDIA_BUCKET)
+    .upload(filePath, blob, {
       contentType: 'image/jpeg',
+      upsert: false,
     });
 
-    uploadTask.on(
-      'state_changed',
-      (snapshot) => {
-        if (snapshot.totalBytes > 0) {
-          const uploadFraction = snapshot.bytesTransferred / snapshot.totalBytes;
-          onProgress?.(Math.min(98, Math.round(20 + uploadFraction * 78)));
-        }
-      },
-      (error) => {
-        reject(
-          new Error(
-            error?.message?.includes('network')
-              ? 'Upload failed due to a network issue. Please try again.'
-              : 'Could not upload photo. Please check your connection and try again.'
-          )
-        );
-      },
-      async () => {
-        try {
-          const downloadUrl = await getDownloadURL(uploadTask.snapshot.ref);
-          onProgress?.(100);
-          resolve(downloadUrl);
-        } catch {
-          reject(
-            new Error('Photo uploaded, but its URL could not be retrieved.')
-          );
-        }
-      }
+  if (uploadError) {
+    const msg = uploadError.message?.toLowerCase() ?? '';
+    throw new Error(
+      msg.includes('network') || msg.includes('fetch')
+        ? 'Upload failed due to a network issue. Please try again.'
+        : 'Could not upload photo. Please check your connection and try again.'
     );
-  });
+  }
+
+  onProgress?.(90);
+  const { data } = supabase.storage
+    .from(SUPABASE_MEDIA_BUCKET)
+    .getPublicUrl(filePath);
+
+  if (!data?.publicUrl) {
+    throw new Error('Photo uploaded, but its URL could not be retrieved.');
+  }
+
+  onProgress?.(100);
+  return data.publicUrl;
 }

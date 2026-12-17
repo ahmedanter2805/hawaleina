@@ -4,7 +4,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import { Input } from '../components/Input';
-import { isFirebaseConfigured } from '../config';
+import { isSupabaseConfigured } from '../config';
 import { useAuth } from '../context/AuthContext';
 import { loginWithDemoAccount, loginWithUsername } from '../services/auth';
 
@@ -18,7 +18,7 @@ export function Login() {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const firebaseReady = isFirebaseConfigured();
+  const backendReady = isSupabaseConfigured();
 
   const handleDemoLogin = (role: 'student' | 'staff') => {
     const profile = loginWithDemoAccount(role);
@@ -74,13 +74,13 @@ export function Login() {
           </p>
         </div>
 
-        {!firebaseReady ? (
+        {!backendReady ? (
           <Card tone="sand" className="mb-5 p-4">
             <div className="flex items-start gap-2.5 text-xs text-[#4A3426] leading-relaxed mb-3">
               <Info size={17} className="flex-shrink-0 mt-0.5 text-[#8B5E3C]" />
               <span>
                 <strong>Local Demo Mode active</strong> (no <code>.env</code>{' '}
-                Firebase credentials found). Sign in, register, or jump in
+                Supabase credentials found). Sign in, register, or jump in
                 immediately:
               </span>
             </div>

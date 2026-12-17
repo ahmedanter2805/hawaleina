@@ -1,35 +1,19 @@
 /**
- * Central application configuration.
- * Supports both VITE_FIREBASE_* and EXPO_PUBLIC_FIREBASE_* environment variables.
+ * Central application configuration for Supabase and app constants.
  */
 const env = import.meta.env;
 
-export const FIREBASE_ENV = {
-  apiKey: env.VITE_FIREBASE_API_KEY ?? env.EXPO_PUBLIC_FIREBASE_API_KEY ?? '',
-  authDomain:
-    env.VITE_FIREBASE_AUTH_DOMAIN ?? env.EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN ?? '',
-  projectId:
-    env.VITE_FIREBASE_PROJECT_ID ?? env.EXPO_PUBLIC_FIREBASE_PROJECT_ID ?? '',
-  storageBucket:
-    env.VITE_FIREBASE_STORAGE_BUCKET ??
-    env.EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET ??
-    '',
-  messagingSenderId:
-    env.VITE_FIREBASE_MESSAGING_SENDER_ID ??
-    env.EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID ??
-    '',
-  appId: env.VITE_FIREBASE_APP_ID ?? env.EXPO_PUBLIC_FIREBASE_APP_ID ?? '',
+export const SUPABASE_ENV = {
+  url: env.VITE_SUPABASE_URL ?? '',
+  publishableKey:
+    env.VITE_SUPABASE_PUBLISHABLE_KEY ?? env.VITE_SUPABASE_ANON_KEY ?? '',
 } as const;
 
-export function isFirebaseConfigured(): boolean {
-  return Boolean(
-    FIREBASE_ENV.apiKey &&
-      FIREBASE_ENV.authDomain &&
-      FIREBASE_ENV.projectId &&
-      FIREBASE_ENV.storageBucket &&
-      FIREBASE_ENV.appId
-  );
+export function isSupabaseConfigured(): boolean {
+  return Boolean(SUPABASE_ENV.url && SUPABASE_ENV.publishableKey);
 }
+
+export const SUPABASE_MEDIA_BUCKET = 'hawaleina-media';
 
 export const INTERNAL_EMAIL_DOMAIN = 'hawaleina.app';
 

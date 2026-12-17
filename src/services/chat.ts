@@ -1,17 +1,4 @@
-import {
-  addDoc,
-  collection,
-  doc,
-  getDoc,
-  increment,
-  onSnapshot,
-  orderBy,
-  query,
-  setDoc,
-  updateDoc,
-  where,
-} from 'firebase/firestore';
-import { isFirebaseConfigured } from '../config';
+import { isSupabaseConfigured } from '../config';
 import { ChatMessage, Conversation, PostSnapshotRef } from '../types';
 import {
   clearDemoUnread,
@@ -21,10 +8,49 @@ import {
   sendDemoMessage,
   subscribeDemoStore,
 } from './demoStore';
-import { getFirebaseDb } from './firebase';
+import { getSupabaseClient } from './supabase';
 
 export function getConversationId(uidA: string, uidB: string): string {
   return [uidA, uidB].sort().join('_');
+}
+
+function rowToConversation(row: Record<string, unknown>): Conversation {
+  const participantsRaw = Array.isArray(row.participants)
+    ? row.participants.map(String)
+    : ['', ''];
+  const lastMessageAtRaw = row.last_message_at
+    ? new Date(String(row.last_message_at)).getTime()
+    : 0;
+  const unreadRaw = (row.unread ?? {}) as Record<string, unknown>;
+  const unread: Record<string, number> = {};
+  for (const [k, v] of Object.entries(unreadRaw)) {
+    unread[k] = Number(v ?? 0);
+  }
+  return {
+    id: String(row.id ?? ''),
+    participants: [
+      participantsRaw[0] ?? '',
+      participantsRaw[1] ?? '',
+    ] as [string, string],
+    participantNames: (row.participant_names ?? {}) as Record<string, string>,
+    lastMessage: String(row.last_message ?? ''),
+    lastMessageAt: Number.isFinite(lastMessageAtRaw) ? lastMessageAtRaw : 0,
+    unread,
+    postRef: (row.post_ref as PostSnapshotRef | null) ?? undefined,
+  };
+}
+
+function rowToMessage(row: Record<string, unknown>): ChatMessage {
+  const createdAtRaw = row.created_at
+    ? new Date(String(row.created_at)).getTime()
+    : Date.now();
+  return {
+    id: String(row.id ?? ''),
+    text: String(row.text ?? ''),
+    senderUid: String(row.sender_uid ?? ''),
+    createdAt: Number.isFinite(createdAtRaw) ? createdAtRaw : Date.now(),
+    postId: row.post_id ? String(row.post_id) : undefined,
+  };
 }
 
 export async function ensureConversation(params: {
@@ -39,7 +65,7 @@ export async function ensureConversation(params: {
     throw new Error('You cannot start a chat with yourself.');
   }
 
-  if (!isFirebaseConfigured()) {
+  if (!isSupabaseConfigured()) {
     return ensureDemoConversation({
       currentUid,
       currentUsername,
@@ -49,37 +75,47 @@ export async function ensureConversation(params: {
     });
   }
 
-  const db = getFirebaseDb();
+  const supabase = getSupabaseClient();
   const convId = getConversationId(currentUid, otherUid);
-  const convRef = doc(db, 'conversations', convId);
-  const snap = await getDoc(convRef);
+  const { data: existing } = await supabase
+    .from('conversations')
+    .select('id, participant_names')
+    .eq('id', convId)
+    .maybeSingle();
 
   const sortedParticipants = [currentUid, otherUid].sort() as [string, string];
 
-  if (!snap.exists()) {
-    await setDoc(convRef, {
+  if (!existing) {
+    await supabase.from('conversations').insert({
+      id: convId,
       participants: sortedParticipants,
-      participantNames: {
+      participant_names: {
         [currentUid]: currentUsername,
         [otherUid]: otherUsername,
       },
-      lastMessage: '',
-      lastMessageAt: Date.now(),
+      last_message: '',
       unread: {
         [currentUid]: 0,
         [otherUid]: 0,
       },
-      ...(postRef ? { postRef } : {}),
+      ...(postRef ? { post_ref: postRef } : {}),
     });
   } else {
-    const updates: Record<string, string | PostSnapshotRef> = {
-      [`participantNames.${currentUid}`]: currentUsername,
-      [`participantNames.${otherUid}`]: otherUsername,
+    const mergedNames = {
+      ...((existing.participant_names as Record<string, string>) ?? {}),
+      [currentUid]: currentUsername,
+      [otherUid]: otherUsername,
+    };
+    const updatePayload: Record<string, unknown> = {
+      participant_names: mergedNames,
     };
     if (postRef) {
-      updates.postRef = postRef;
+      updatePayload.post_ref = postRef;
     }
-    await updateDoc(convRef, updates);
+    await supabase
+      .from('conversations')
+      .update(updatePayload)
+      .eq('id', convId);
   }
 
   return convId;
@@ -91,7 +127,7 @@ export function subscribeToInbox(params: {
   onError: (message: string) => void;
 }): () => void {
   const { uid, onUpdate, onError } = params;
-  if (!isFirebaseConfigured()) {
+  if (!isSupabaseConfigured()) {
     const emit = () => {
       const { conversations, totalUnread } = getDemoInbox(uid);
       onUpdate(conversations, totalUnread);
@@ -99,39 +135,51 @@ export function subscribeToInbox(params: {
     emit();
     return subscribeDemoStore(emit);
   }
-  const db = getFirebaseDb();
-  const q = query(
-    collection(db, 'conversations'),
-    where('participants', 'array-contains', uid),
-    orderBy('lastMessageAt', 'desc')
-  );
 
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      let totalUnread = 0;
-      const items: Conversation[] = snapshot.docs.map((d) => {
-        const data = d.data();
-        const unreadMap = (data.unread ?? {}) as Record<string, number>;
-        const mineUnread = Number(unreadMap[uid] ?? 0);
-        totalUnread += mineUnread;
+  const supabase = getSupabaseClient();
+  let active = true;
 
-        return {
-          id: d.id,
-          participants: (data.participants ?? ['', '']) as [string, string],
-          participantNames: (data.participantNames ?? {}) as Record<string, string>,
-          lastMessage: String(data.lastMessage ?? ''),
-          lastMessageAt: Number(data.lastMessageAt ?? 0),
-          unread: unreadMap,
-          postRef: data.postRef as PostSnapshotRef | undefined,
-        };
-      });
-      onUpdate(items, totalUnread);
-    },
-    () => {
+  const fetchInbox = async () => {
+    const { data, error } = await supabase
+      .from('conversations')
+      .select(
+        'id, participants, participant_names, last_message, last_message_at, unread, post_ref'
+      )
+      .contains('participants', [uid])
+      .order('last_message_at', { ascending: false });
+
+    if (!active) return;
+    if (error) {
       onError('Unable to load your messages right now.');
+      return;
     }
-  );
+
+    let totalUnread = 0;
+    const items = (data ?? []).map((row) => {
+      const conv = rowToConversation(row as Record<string, unknown>);
+      totalUnread += Number(conv.unread[uid] ?? 0);
+      return conv;
+    });
+    onUpdate(items, totalUnread);
+  };
+
+  void fetchInbox();
+
+  const channel = supabase
+    .channel(`inbox-${uid}-${Math.random().toString(36).slice(2, 8)}`)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'conversations' },
+      () => {
+        void fetchInbox();
+      }
+    )
+    .subscribe();
+
+  return () => {
+    active = false;
+    void supabase.removeChannel(channel);
+  };
 }
 
 export function subscribeToMessages(params: {
@@ -140,52 +188,70 @@ export function subscribeToMessages(params: {
   onError: (message: string) => void;
 }): () => void {
   const { conversationId, onUpdate, onError } = params;
-  if (!isFirebaseConfigured()) {
+  if (!isSupabaseConfigured()) {
     const emit = () => onUpdate(getDemoMessages(conversationId));
     emit();
     return subscribeDemoStore(emit);
   }
-  const db = getFirebaseDb();
-  const q = query(
-    collection(db, 'conversations', conversationId, 'messages'),
-    orderBy('createdAt', 'asc')
-  );
 
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const messages: ChatMessage[] = snapshot.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          text: String(data.text ?? ''),
-          senderUid: String(data.senderUid ?? ''),
-          createdAt: Number(data.createdAt ?? Date.now()),
-          postId: data.postId ? String(data.postId) : undefined,
-        };
-      });
-      onUpdate(messages);
-    },
-    () => {
+  const supabase = getSupabaseClient();
+  let active = true;
+
+  const fetchMessages = async () => {
+    const { data, error } = await supabase
+      .from('messages')
+      .select('id, text, sender_uid, post_id, created_at')
+      .eq('conversation_id', conversationId)
+      .order('created_at', { ascending: true });
+
+    if (!active) return;
+    if (error) {
       onError('Unable to load chat messages.');
+      return;
     }
-  );
+
+    const items = (data ?? []).map((row) =>
+      rowToMessage(row as Record<string, unknown>)
+    );
+    onUpdate(items);
+  };
+
+  void fetchMessages();
+
+  const channel = supabase
+    .channel(`messages-${conversationId}-${Math.random().toString(36).slice(2, 8)}`)
+    .on(
+      'postgres_changes',
+      {
+        event: 'INSERT',
+        schema: 'public',
+        table: 'messages',
+        filter: `conversation_id=eq.${conversationId}`,
+      },
+      () => {
+        void fetchMessages();
+      }
+    )
+    .subscribe();
+
+  return () => {
+    active = false;
+    void supabase.removeChannel(channel);
+  };
 }
 
 export async function clearUnreadCount(
   conversationId: string,
   uid: string
 ): Promise<void> {
-  if (!isFirebaseConfigured()) {
+  if (!isSupabaseConfigured()) {
     clearDemoUnread(conversationId, uid);
     return;
   }
-  const db = getFirebaseDb();
-  const convRef = doc(db, 'conversations', conversationId);
-  const snap = await getDoc(convRef);
-  if (!snap.exists()) return;
-  await updateDoc(convRef, {
-    [`unread.${uid}`]: 0,
+
+  const supabase = getSupabaseClient();
+  await supabase.rpc('clear_conversation_unread', {
+    p_conversation_id: conversationId,
   });
 }
 
@@ -201,7 +267,7 @@ export async function sendMessage(params: {
   const trimmed = params.text.trim();
   if (!trimmed) return;
 
-  if (!isFirebaseConfigured()) {
+  if (!isSupabaseConfigured()) {
     sendDemoMessage({
       senderUid: params.senderUid,
       senderUsername: params.senderUsername,
@@ -213,28 +279,18 @@ export async function sendMessage(params: {
     return;
   }
 
-  const convId = await ensureConversation({
-    currentUid: params.senderUid,
-    currentUsername: params.senderUsername,
-    otherUid: params.otherUid,
-    otherUsername: params.otherUsername,
-    postRef: params.postRef,
+  const convId = getConversationId(params.senderUid, params.otherUid);
+  const supabase = getSupabaseClient();
+  const { error } = await supabase.rpc('send_chat_message', {
+    p_conversation_id: convId,
+    p_other_uid: params.otherUid,
+    p_sender_username: params.senderUsername,
+    p_other_username: params.otherUsername,
+    p_text: trimmed,
+    p_post_ref: params.postRef ?? null,
   });
 
-  const db = getFirebaseDb();
-  const now = Date.now();
-
-  await addDoc(collection(db, 'conversations', convId, 'messages'), {
-    text: trimmed,
-    senderUid: params.senderUid,
-    createdAt: now,
-    ...(params.postRef?.postId ? { postId: params.postRef.postId } : {}),
-  });
-
-  await updateDoc(doc(db, 'conversations', convId), {
-    lastMessage: trimmed,
-    lastMessageAt: now,
-    [`unread.${params.senderUid}`]: 0,
-    [`unread.${params.otherUid}`]: increment(1),
-  });
+  if (error) {
+    throw new Error(error.message || 'Unable to send message right now.');
+  }
 }

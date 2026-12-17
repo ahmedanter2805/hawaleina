@@ -1,14 +1,4 @@
-import {
-  addDoc,
-  collection,
-  doc,
-  onSnapshot,
-  orderBy,
-  query,
-  updateDoc,
-  where,
-} from 'firebase/firestore';
-import { isFirebaseConfigured } from '../config';
+import { isSupabaseConfigured } from '../config';
 import { MaintenanceReport, ReportStatus } from '../types';
 import {
   addDemoReport,
@@ -17,8 +7,8 @@ import {
   subscribeDemoStore,
   updateDemoReportStatus,
 } from './demoStore';
-import { getFirebaseDb } from './firebase';
 import { compressAndUploadImage, compressImageToDataUrl } from './storage';
+import { getSupabaseClient } from './supabase';
 
 export type ReportFilter = 'all' | ReportStatus;
 
@@ -43,27 +33,29 @@ export const REPORT_STATUS_META: Record<
   },
 };
 
-function docToReport(
-  id: string,
-  data: Record<string, unknown>,
+function rowToReport(
+  row: Record<string, unknown>,
   fallbackUid = ''
 ): MaintenanceReport {
-  const rawStatus = data.status;
+  const rawStatus = row.status;
   const status: ReportStatus =
     rawStatus === 'in_progress' || rawStatus === 'fixed'
       ? rawStatus
       : 'received';
+  const createdAtRaw = row.created_at
+    ? new Date(String(row.created_at)).getTime()
+    : Date.now();
 
   return {
-    id,
-    imageUrl: String(data.imageUrl ?? ''),
-    description: String(data.description ?? ''),
-    location: String(data.location ?? ''),
-    authorUid: String(data.authorUid ?? fallbackUid),
-    authorUsername: data.authorUsername
-      ? String(data.authorUsername)
+    id: String(row.id ?? ''),
+    imageUrl: String(row.image_url ?? ''),
+    description: String(row.description ?? ''),
+    location: String(row.location ?? ''),
+    authorUid: String(row.author_uid ?? fallbackUid),
+    authorUsername: row.author_username
+      ? String(row.author_username)
       : undefined,
-    createdAt: Number(data.createdAt ?? Date.now()),
+    createdAt: Number.isFinite(createdAtRaw) ? createdAtRaw : Date.now(),
     status,
   };
 }
@@ -86,7 +78,7 @@ export async function createMaintenanceReport(params: {
     throw new Error('Please describe the problem in at least 10 characters.');
   }
 
-  if (!isFirebaseConfigured()) {
+  if (!isSupabaseConfigured()) {
     const dataUrl = await compressImageToDataUrl(
       params.imageFile,
       params.onProgress
@@ -107,18 +99,25 @@ export async function createMaintenanceReport(params: {
     onProgress: params.onProgress,
   });
 
-  const db = getFirebaseDb();
-  const docRef = await addDoc(collection(db, 'reports'), {
-    imageUrl,
-    description,
-    location,
-    authorUid: params.authorUid,
-    ...(params.authorUsername ? { authorUsername: params.authorUsername } : {}),
-    createdAt: Date.now(),
-    status: 'received' as ReportStatus,
-  });
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('reports')
+    .insert({
+      image_url: imageUrl,
+      description,
+      location,
+      author_uid: params.authorUid,
+      author_username: params.authorUsername ?? null,
+      status: 'received' as ReportStatus,
+    })
+    .select('id')
+    .single();
 
-  return docRef.id;
+  if (error || !data) {
+    throw new Error('Unable to submit maintenance report. Please try again.');
+  }
+
+  return String(data.id);
 }
 
 export function subscribeToMyReports(params: {
@@ -127,31 +126,59 @@ export function subscribeToMyReports(params: {
   onError: (message: string) => void;
 }): () => void {
   const { authorUid, onUpdate, onError } = params;
-  if (!isFirebaseConfigured()) {
+  if (!isSupabaseConfigured()) {
     const emit = () => onUpdate(getDemoMyReports(authorUid));
     emit();
     return subscribeDemoStore(emit);
   }
 
-  const db = getFirebaseDb();
-  const q = query(
-    collection(db, 'reports'),
-    where('authorUid', '==', authorUid),
-    orderBy('createdAt', 'desc')
-  );
+  const supabase = getSupabaseClient();
+  let active = true;
 
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const items = snapshot.docs.map((d) =>
-        docToReport(d.id, d.data() as Record<string, unknown>, authorUid)
-      );
-      onUpdate(items);
-    },
-    () => {
+  const fetchMyReports = async () => {
+    const { data, error } = await supabase
+      .from('reports')
+      .select(
+        'id, image_url, description, location, author_uid, author_username, status, created_at'
+      )
+      .eq('author_uid', authorUid)
+      .order('created_at', { ascending: false });
+
+    if (!active) return;
+    if (error) {
       onError('Unable to load your maintenance reports right now.');
+      return;
     }
-  );
+
+    onUpdate(
+      (data ?? []).map((row) =>
+        rowToReport(row as Record<string, unknown>, authorUid)
+      )
+    );
+  };
+
+  void fetchMyReports();
+
+  const channel = supabase
+    .channel(`my-reports-${authorUid}-${Math.random().toString(36).slice(2, 8)}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'reports',
+        filter: `author_uid=eq.${authorUid}`,
+      },
+      () => {
+        void fetchMyReports();
+      }
+    )
+    .subscribe();
+
+  return () => {
+    active = false;
+    void supabase.removeChannel(channel);
+  };
 }
 
 export function subscribeToAllReports(params: {
@@ -160,50 +187,79 @@ export function subscribeToAllReports(params: {
   onError: (message: string) => void;
 }): () => void {
   const { statusFilter, onUpdate, onError } = params;
-  if (!isFirebaseConfigured()) {
+  if (!isSupabaseConfigured()) {
     const emit = () => onUpdate(getDemoAllReports(statusFilter));
     emit();
     return subscribeDemoStore(emit);
   }
 
-  const db = getFirebaseDb();
-  const reportsRef = collection(db, 'reports');
-  const q =
-    statusFilter === 'all'
-      ? query(reportsRef, orderBy('createdAt', 'desc'))
-      : query(
-          reportsRef,
-          where('status', '==', statusFilter),
-          orderBy('createdAt', 'desc')
-        );
+  const supabase = getSupabaseClient();
+  let active = true;
 
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const items = snapshot.docs.map((d) =>
-        docToReport(d.id, d.data() as Record<string, unknown>)
-      );
-      onUpdate(items);
-    },
-    (err) => {
+  const fetchAllReports = async () => {
+    let query = supabase
+      .from('reports')
+      .select(
+        'id, image_url, description, location, author_uid, author_username, status, created_at'
+      )
+      .order('created_at', { ascending: false });
+
+    if (statusFilter !== 'all') {
+      query = query.eq('status', statusFilter);
+    }
+
+    const { data, error } = await query;
+    if (!active) return;
+
+    if (error) {
       onError(
-        err.message?.includes('permission')
+        error.message?.toLowerCase().includes('permission')
           ? 'Only designated maintenance staff can view all reports.'
           : 'Unable to load maintenance reports right now.'
       );
+      return;
     }
-  );
+
+    onUpdate(
+      (data ?? []).map((row) => rowToReport(row as Record<string, unknown>))
+    );
+  };
+
+  void fetchAllReports();
+
+  const channel = supabase
+    .channel(`staff-reports-${statusFilter}-${Math.random().toString(36).slice(2, 8)}`)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'reports' },
+      () => {
+        void fetchAllReports();
+      }
+    )
+    .subscribe();
+
+  return () => {
+    active = false;
+    void supabase.removeChannel(channel);
+  };
 }
 
 export async function updateMaintenanceReportStatus(
   reportId: string,
   status: ReportStatus
 ): Promise<void> {
-  if (!isFirebaseConfigured()) {
+  if (!isSupabaseConfigured()) {
     updateDemoReportStatus(reportId, status);
     return;
   }
 
-  const db = getFirebaseDb();
-  await updateDoc(doc(db, 'reports', reportId), { status });
+  const supabase = getSupabaseClient();
+  const { error } = await supabase
+    .from('reports')
+    .update({ status })
+    .eq('id', reportId);
+
+  if (error) {
+    throw new Error('Unable to update report status right now.');
+  }
 }
